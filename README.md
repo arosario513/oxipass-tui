@@ -123,10 +123,11 @@ Vaults are saved as `<name>.opdb`. Keyfiles are saved as `<name>.opkey`.
 ### Vault (`.opdb`)
 
 ```
-[salt: 16 bytes][nonce: 12 bytes][ciphertext + GCM tag]
+["OXPV"][version: 1 byte][argon2 m_cost, t_cost, p_cost: 3 × u32 LE][salt: 16 bytes]
+[nonce: 12 bytes][ciphertext + GCM tag]
 ```
 
-The plaintext is JSON, deflate-compressed and then AES-256-GCM encrypted. The 32-byte key is derived from the master password (concatenated with the keyfile bytes if present) using Argon2. The vault is fully re-encrypted on every save. A wrong master password causes AES-GCM authentication to fail. No plaintext is ever exposed.
+The plaintext is JSON, deflate-compressed and then AES-256-GCM encrypted. The 32-byte key is derived from the master password (concatenated with the keyfile bytes if present) using Argon2id with the parameters stored in the header. The 33-byte header is authenticated as GCM associated data, so it can't be altered without decryption failing. Vaults from v1.2.0 and earlier (no header) still open and are upgraded on their next save. The vault is fully re-encrypted on every save. A wrong master password causes AES-GCM authentication to fail. No plaintext is ever exposed.
 
 ### Keyfile (`.opkey`)
 
