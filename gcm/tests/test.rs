@@ -87,6 +87,44 @@ fn encrypt_decrypt_with_derived_key() -> Result<(), Error> {
 }
 
 #[test]
+fn aad_roundtrip() -> Result<(), Error> {
+    let key = Aes256Gcm::generate_key(OsRng);
+    let nonce = Aes256Gcm::generate_nonce(OsRng);
+    let enc = encrypt_aad(b"secret", b"header", &key, nonce)?;
+    assert_eq!(decrypt_aad(&enc, b"header", &key)?, b"secret");
+    Ok(())
+}
+
+#[test]
+fn aad_mismatch_fails() -> Result<(), Error> {
+    let key = Aes256Gcm::generate_key(OsRng);
+    let nonce = Aes256Gcm::generate_nonce(OsRng);
+    let enc = encrypt_aad(b"secret", b"header", &key, nonce)?;
+    assert!(decrypt_aad(&enc, b"Header", &key).is_err());
+    assert!(decrypt(&enc, &key).is_err());
+    Ok(())
+}
+
+#[test]
+fn empty_aad_matches_plain_gcm() -> Result<(), Error> {
+    let key = Aes256Gcm::generate_key(OsRng);
+    let nonce = Aes256Gcm::generate_nonce(OsRng);
+    let enc = encrypt_aad(b"secret", &[], &key, nonce)?;
+    assert_eq!(enc, encrypt(b"secret", &key, nonce)?);
+    assert_eq!(decrypt(&enc, &key)?, b"secret");
+    Ok(())
+}
+
+#[test]
+fn default_params_match_legacy_kdf() -> Result<(), Error> {
+    let salt = [3u8; 16];
+    let legacy = derive_key_from_bytes_with_salt(b"password", &salt)?;
+    let explicit = derive_key_from_bytes_with_params(b"password", &salt, 19 * 1024, 2, 1)?;
+    assert_eq!(legacy, explicit);
+    Ok(())
+}
+
+#[test]
 fn base64_roundtrip() {
     use base64::Engine;
     let data: Vec<u8> = (0u8..=255).collect();

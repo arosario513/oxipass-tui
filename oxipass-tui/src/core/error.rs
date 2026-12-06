@@ -10,6 +10,8 @@ pub enum VaultError {
     Crypto(#[from] gcm::prelude::Error),
     #[error("Invalid vault file")]
     InvalidFile,
+    #[error("Unsupported vault format version {0}; this vault needs a newer oxipass-tui")]
+    UnsupportedVersion(u8),
     #[error("Vault already exists at {0}")]
     VaultExists(std::path::PathBuf),
     #[error("Passwords do not match")]

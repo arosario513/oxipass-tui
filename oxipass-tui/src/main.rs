@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
-use oxipass_tui::core::{KeyFile, MasterKey, Vault, VaultError};
+use oxipass_tui::core::{KdfParams, KeyFile, MasterKey, Vault, VaultError};
 use oxipass_tui::tui;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -50,7 +51,33 @@ fn load_keyfile(path: &Path) -> Result<Zeroizing<[u8; 32]>, VaultError> {
 fn open_vault(path: &Path, keyfile: Option<&Path>) -> Result<(Vault, MasterKey), VaultError> {
     let password = Zeroizing::new(rpassword::prompt_password("Master password: ")?);
     let kf_bytes = keyfile.map(load_keyfile).transpose()?;
-    Vault::load(path, &password, kf_bytes.as_ref().map(|k| k.as_slice()))
+    let kf = kf_bytes.as_ref().map(|k| k.as_slice());
+    let (vault, key) = Vault::load(path, &password, kf)?;
+    if !key.is_outdated() {
+        return Ok((vault, key));
+    }
+    confirm_upgrade(&key)?;
+    // New salt + CURRENT params; written to disk on the next save.
+    Ok((vault, MasterKey::new(&password, kf)?))
+}
+
+fn confirm_upgrade(key: &MasterKey) -> Result<(), VaultError> {
+    println!(
+        "{} This vault uses older key-derivation settings ({}).",
+        WARN,
+        key.params()
+    );
+    println!(
+        "    It will be re-encrypted with stronger settings ({}) the next time it's saved.",
+        KdfParams::CURRENT
+    );
+    println!(
+        "    After that, oxipass-tui v1.2.0 and older can't open it. The previous file is kept as .opdb.bak."
+    );
+    print!("    Press Enter to continue, or Ctrl+C to quit without changes. ");
+    std::io::stdout().flush()?;
+    std::io::stdin().read_line(&mut String::new())?;
+    Ok(())
 }
 
 fn create_vault(path: &Path, keyfile: Option<&Path>) -> Result<(Vault, MasterKey), VaultError> {
@@ -103,6 +130,13 @@ fn main() -> Result<(), VaultError> {
                     eprintln!(
                         "{} Failed to open vault. Wrong password, or this vault requires a key file (-k).",
                         ERR
+                    );
+                    std::process::exit(1);
+                }
+                Err(VaultError::UnsupportedVersion(v)) => {
+                    eprintln!(
+                        "{} This vault uses format v{} from a newer oxipass-tui. Update oxipass-tui to open it.",
+                        ERR, v
                     );
                     std::process::exit(1);
                 }

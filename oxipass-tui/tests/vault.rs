@@ -1,4 +1,10 @@
-use oxipass_tui::core::{Entry, MasterKey, Vault};
+use aes_gcm::{Aes256Gcm, Key};
+use flate2::Compression;
+use flate2::write::DeflateEncoder;
+use gcm::prelude::*;
+use oxipass_tui::core::{Entry, KdfParams, MasterKey, Vault, VaultError};
+use std::io::Write;
+use std::path::Path;
 use uuid::Uuid;
 
 fn login(name: &str, password: &str) -> Entry {
@@ -93,4 +99,130 @@ fn replace_entry() {
     vault.push_entry(entry);
     vault.replace_entry(id, login("new", "newpass"));
     assert!(matches!(&vault.entries()[0], Entry::Login { name, .. } if name == "new"));
+}
+
+/// Writes a vault the way <= v1.2.0 did: salt | nonce | ciphertext, no header.
+fn write_legacy(path: &Path, password: &str, entries: &str) {
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(format!(r#"{{"entries":{entries}}}"#).as_bytes())
+        .unwrap();
+    let plaintext = enc.finish().unwrap();
+    let salt = [9u8; 16];
+    let key_bytes = derive_key_from_bytes_with_salt(password.as_bytes(), &salt).unwrap();
+    let key = Key::<Aes256Gcm>::from(key_bytes);
+    let blob = encrypt(&plaintext, &key, generate_nonce()).unwrap();
+    std::fs::write(path, [&salt[..], &blob].concat()).unwrap();
+}
+
+#[test]
+fn new_vault_has_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    Vault::new()
+        .save(&path, &MasterKey::new("pw", None).unwrap())
+        .unwrap();
+    let data = std::fs::read(path.with_extension("opdb")).unwrap();
+    assert_eq!(&data[..5], b"OXPV\x01");
+}
+
+#[test]
+fn legacy_vault_opens_and_migrates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let opdb = path.with_extension("opdb");
+    write_legacy(&opdb, "pw", "[]");
+
+    let (mut vault, key) = Vault::load(&opdb, "pw", None).unwrap();
+    assert!(vault.entries().is_empty());
+    vault.push_entry(login("GitHub", "s3cr3t"));
+    vault.save(&path, &key).unwrap();
+
+    let data = std::fs::read(&opdb).unwrap();
+    assert!(data.starts_with(b"OXPV"));
+    let (reloaded, _) = Vault::load(&opdb, "pw", None).unwrap();
+    assert_eq!(reloaded.entries().len(), 1);
+}
+
+#[test]
+fn tampered_header_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let opdb = path.with_extension("opdb");
+    Vault::new()
+        .save(&path, &MasterKey::new("pw", None).unwrap())
+        .unwrap();
+
+    // Flip a salt byte: still a well-formed header, but no longer authenticates.
+    let mut data = std::fs::read(&opdb).unwrap();
+    data[20] ^= 1;
+    std::fs::write(&opdb, &data).unwrap();
+    assert!(matches!(
+        Vault::load(&opdb, "pw", None),
+        Err(VaultError::Crypto(_))
+    ));
+}
+
+#[test]
+fn unknown_version_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let opdb = path.with_extension("opdb");
+    Vault::new()
+        .save(&path, &MasterKey::new("pw", None).unwrap())
+        .unwrap();
+
+    let mut data = std::fs::read(&opdb).unwrap();
+    data[4] = 2;
+    std::fs::write(&opdb, &data).unwrap();
+    assert!(matches!(
+        Vault::load(&opdb, "pw", None),
+        Err(VaultError::UnsupportedVersion(2))
+    ));
+}
+
+#[test]
+fn oversized_kdf_params_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let opdb = path.with_extension("opdb");
+    Vault::new()
+        .save(&path, &MasterKey::new("pw", None).unwrap())
+        .unwrap();
+
+    let mut data = std::fs::read(&opdb).unwrap();
+    data[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
+    std::fs::write(&opdb, &data).unwrap();
+    assert!(matches!(
+        Vault::load(&opdb, "pw", None),
+        Err(VaultError::InvalidFile)
+    ));
+}
+
+#[test]
+fn legacy_key_is_outdated_new_key_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let opdb = dir.path().join("vault.opdb");
+    write_legacy(&opdb, "pw", "[]");
+
+    let (_, legacy) = Vault::load(&opdb, "pw", None).unwrap();
+    assert!(legacy.is_outdated());
+    assert!(!MasterKey::new("pw", None).unwrap().is_outdated());
+}
+
+#[test]
+fn upgraded_key_reopens_with_current_params() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let opdb = path.with_extension("opdb");
+    write_legacy(&opdb, "pw", "[]");
+
+    // What main.rs does after the user confirms the upgrade.
+    let (vault, _) = Vault::load(&opdb, "pw", None).unwrap();
+    vault
+        .save(&path, &MasterKey::new("pw", None).unwrap())
+        .unwrap();
+
+    let (_, key) = Vault::load(&opdb, "pw", None).unwrap();
+    assert_eq!(key.params(), KdfParams::CURRENT);
+    assert!(!key.is_outdated());
 }
